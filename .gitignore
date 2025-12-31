@@ -4,21 +4,32 @@ __pycache__/
 *$py.class
 *.so
 .Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual Environment
 venv/
 env/
 ENV/
-*.egg-info/
-dist/
-build/
+.venv
 
-# Файлы конфигурации с секретами
+# Environment variables
 .env
-
-# Данные ChromaDB
-chroma_db/
-
-# Кеш
-cache.json
+.env.local
+.env.*.local
 
 # IDE
 .vscode/
@@ -27,7 +38,26 @@ cache.json
 *.swo
 *~
 
+# FAISS storage
+faiss_storage/
+*.index
+*_metadata.pkl
+
+# ChromaDB (старая база, если осталась)
+chroma_db/
+
+# Cache
+cache.json
+
 # OS
 .DS_Store
 Thumbs.db
+desktop.ini
 
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.bak
+*.swp

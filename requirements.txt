@@ -3,9 +3,15 @@
 # OpenAI API клиент для работы с LLM и эмбеддингами
 openai>=1.12.0
 
-# ChromaDB для локального векторного хранилища
-chromadb>=0.4.22
+# FAISS для локального векторного хранилища
+faiss-cpu>=1.7.4
+
+# NumPy для работы с массивами (требуется для FAISS)
+numpy>=1.24.0
 
 # Загрузка переменных окружения из .env файла
 python-dotenv>=1.0.0
+
+# Requests для HTTP запросов к Yandex Cloud API
+requests>=2.31.0
 

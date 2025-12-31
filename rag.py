@@ -26,27 +26,44 @@ class RAGAssistant:
         self, 
         embedding_store,
         api_key: Optional[str] = None,
-        model: str = "gpt-3.5-turbo",
-        temperature: float = 0.7
+        folder_id: Optional[str] = None,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None
     ):
         """
         Инициализация RAG-ассистента.
         
         Args:
             embedding_store: Экземпляр EmbeddingStore для поиска документов
-            api_key: API ключ OpenAI (если None, берется из переменной окружения)
-            model: Название модели OpenAI для генерации ответов
+            api_key: API ключ Yandex Cloud (если None, берется из переменной окружения)
+            folder_id: ID каталога Yandex Cloud (если None, берется из переменной окружения)
+            model: Название модели Yandex GPT для генерации ответов
             temperature: Параметр "креативности" модели (0.0 - детерминированный, 1.0 - креативный)
         """
         self.embedding_store = embedding_store
-        self.model = model
-        self.temperature = temperature
         
-        # Инициализируем клиент OpenAI
-        # API ключ берется из параметра или переменной окружения OPENAI_API_KEY
-        self.client = OpenAI(api_key=api_key or os.getenv("OPENAI_API_KEY"))
+        # Получаем параметры из переменных окружения или аргументов
+        self.model = model or os.getenv("MODEL_NAME", "yandexgpt-lite/latest")
+        self.temperature = temperature if temperature is not None else float(os.getenv("TEMPERATURE", "0.7"))
         
-        print(f"✓ RAG-ассистент инициализирован (модель: {model})")
+        # Получаем API ключ и folder_id
+        yandex_api_key = api_key or os.getenv("YANDEX_API_KEY")
+        yandex_folder_id = folder_id or os.getenv("YANDEX_FOLDER_ID")
+        
+        if not yandex_api_key:
+            raise ValueError("Не найден YANDEX_API_KEY в переменных окружения!")
+        if not yandex_folder_id:
+            raise ValueError("Не найден YANDEX_FOLDER_ID в переменных окружения!")
+        
+        # Инициализируем клиент OpenAI для работы с Yandex GPT
+        # Yandex GPT совместим с OpenAI API, но требует специальный base_url и project
+        self.client = OpenAI(
+            api_key=yandex_api_key,
+            base_url="https://llm.api.cloud.yandex.net/v1",
+            project=yandex_folder_id
+        )
+        
+        print(f"✓ RAG-ассистент инициализирован (модель: {model}, Yandex GPT)")
     
     def _format_context(self, search_results: List[Tuple[str, str, float]]) -> str:
         """
@@ -102,8 +119,9 @@ class RAGAssistant:
     def generate_response(
         self, 
         query: str, 
-        top_k: int = 3,
-        verbose: bool = True
+        top_k: Optional[int] = None,
+        verbose: bool = True,
+        source_filter: Optional[str] = None
     ) -> Tuple[str, List[Tuple[str, str, float]]]:
         """
         Генерирует ответ на запрос пользователя используя RAG.
@@ -122,11 +140,16 @@ class RAGAssistant:
         Returns:
             Кортеж (ответ_llm, список_найденных_документов)
         """
+        # Получаем TOP_K из переменных окружения, если не указан
+        if top_k is None:
+            top_k = int(os.getenv("TOP_K", "3"))
+        
         # Шаг 1: Поиск релевантных документов в векторной базе
         if verbose:
-            print(f"\n🔍 Поиск релевантных документов (top_k={top_k})...")
+            filter_info = f", фильтр: {source_filter}" if source_filter else ""
+            print(f"\n🔍 Поиск релевантных документов (top_k={top_k}{filter_info})...")
         
-        search_results = self.embedding_store.search(query, top_k=top_k)
+        search_results = self.embedding_store.search(query, top_k=top_k, source_filter=source_filter)
         
         if verbose and search_results:
             print(f"\n📚 Найдено {len(search_results)} релевантных фрагментов:")
@@ -145,8 +168,12 @@ class RAGAssistant:
             print(f"\n🤖 Генерация ответа с помощью {self.model}...")
         
         try:
+            # Формируем model URI для Yandex GPT
+            yandex_folder_id = os.getenv("YANDEX_FOLDER_ID")
+            model_uri = f"gpt://{yandex_folder_id}/{self.model}"
+            
             response = self.client.chat.completions.create(
-                model=self.model,
+                model=model_uri,
                 messages=[
                     {
                         "role": "system",

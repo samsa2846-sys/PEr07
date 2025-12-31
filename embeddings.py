@@ -1,66 +1,87 @@
 """
-Модуль для работы с эмбеддингами и векторным хранилищем ChromaDB.
+Модуль для работы с эмбеддингами и векторным хранилищем FAISS.
 
-Здесь мы создаем векторные представления текстов используя OpenAI API
-и сохраняем их в ChromaDB для быстрого семантического поиска.
+Здесь мы создаем векторные представления текстов используя Yandex Cloud API
+и сохраняем их в FAISS для быстрого семантического поиска.
 """
 
-import chromadb
-from chromadb.config import Settings
-from openai import OpenAI
-from typing import List, Tuple
+import faiss
+import numpy as np
+import pickle
+from typing import List, Tuple, Optional
+from pathlib import Path
 import os
+import requests
 
 
 class EmbeddingStore:
     """
-    Класс для работы с векторным хранилищем ChromaDB.
+    Класс для работы с векторным хранилищем FAISS.
     
-    Использует OpenAI API для создания эмбеддингов
-    и ChromaDB для их хранения и поиска.
+    Использует Yandex Cloud API для создания эмбеддингов
+    и FAISS для их хранения и поиска.
     """
     
     def __init__(
         self, 
-        collection_name: str = "documents",
-        persist_directory: str = "./chroma_db",
-        embedding_model: str = "text-embedding-3-small",
-        api_key: str = None
+        collection_name: Optional[str] = None,
+        persist_directory: Optional[str] = None,
+        embedding_model: Optional[str] = None,
+        api_key: Optional[str] = None,
+        folder_id: Optional[str] = None
     ):
         """
         Инициализация хранилища эмбеддингов.
         
         Args:
-            collection_name: Имя коллекции в ChromaDB
-            persist_directory: Директория для сохранения данных ChromaDB
-            embedding_model: Название модели OpenAI для эмбеддингов
-            api_key: API ключ OpenAI (если None, берется из переменной окружения)
+            collection_name: Имя коллекции (используется в имени файлов)
+            persist_directory: Директория для сохранения данных FAISS
+            embedding_model: Название модели Yandex для эмбеддингов (по умолчанию text-search-doc)
+            api_key: API ключ Yandex Cloud (если None, берется из переменной окружения)
+            folder_id: ID каталога Yandex Cloud (если None, берется из переменной окружения)
         """
-        print(f"Инициализация ChromaDB в директории: {persist_directory}")
+        # Получаем параметры из переменных окружения или аргументов
+        self.collection_name = collection_name or os.getenv("COLLECTION_NAME", "documents")
+        self.persist_directory = Path(persist_directory or os.getenv("FAISS_PERSIST_DIR", "./faiss_storage"))
+        self.embedding_model = embedding_model or os.getenv("YANDEX_EMBEDDING_MODEL", "text-search-doc")
         
-        # Создаем клиент ChromaDB с персистентным хранилищем
-        # Данные будут сохраняться на диск и загружаться при перезапуске
-        self.client = chromadb.PersistentClient(
-            path=persist_directory,
-            settings=Settings(
-                anonymized_telemetry=False  # Отключаем телеметрию
-            )
-        )
+        print(f"Инициализация FAISS хранилища в директории: {self.persist_directory}")
         
-        # Инициализируем клиент OpenAI для создания эмбеддингов
-        # API ключ берется из параметра или переменной окружения OPENAI_API_KEY
-        self.openai_client = OpenAI(api_key=api_key or os.getenv("OPENAI_API_KEY"))
-        self.embedding_model = embedding_model
+        # Инициализируем параметры для Yandex Cloud API
+        self.api_key = api_key or os.getenv("YANDEX_API_KEY")
+        self.folder_id = folder_id or os.getenv("YANDEX_FOLDER_ID")
+        self.persist_directory.mkdir(exist_ok=True)
         
-        print(f"Модель эмбеддингов: {embedding_model} (OpenAI API)")
+        if not self.api_key:
+            raise ValueError("Не найден YANDEX_API_KEY в переменных окружения!")
+        if not self.folder_id:
+            raise ValueError("Не найден YANDEX_FOLDER_ID в переменных окружения!")
         
-        # Получаем или создаем коллекцию в ChromaDB
-        self.collection = self.client.get_or_create_collection(
-            name=collection_name,
-            metadata={"description": "Документы для RAG-ассистента"}
-        )
+        # URL для API Yandex Cloud эмбеддингов
+        self.api_url = "https://llm.api.cloud.yandex.net/foundationModels/v1/textEmbedding"
         
-        print(f"✓ ChromaDB инициализирована. Документов в коллекции: {self.collection.count()}")
+        # Пути к файлам FAISS
+        self.index_path = self.persist_directory / f"{collection_name}.index"
+        self.metadata_path = self.persist_directory / f"{collection_name}_metadata.pkl"
+        
+        print(f"Модель эмбеддингов: {embedding_model} (Yandex Cloud API)")
+        
+        # Загружаем существующий индекс или создаем новый
+        if self.index_path.exists() and self.metadata_path.exists():
+            print(f"Загрузка существующего FAISS индекса из {self.index_path}...")
+            self.index = faiss.read_index(str(self.index_path))
+            with open(self.metadata_path, 'rb') as f:
+                metadata_dict = pickle.load(f)
+            self.documents = metadata_dict.get('documents', [])
+            self.metadatas = metadata_dict.get('metadatas', [])
+            print(f"✓ FAISS индекс загружен. Документов в коллекции: {len(self.documents)}")
+        else:
+            print("Создание нового FAISS индекса...")
+            # Создадим индекс позже, когда узнаем размерность эмбеддингов
+            self.index = None
+            self.documents = []
+            self.metadatas = []
+            print(f"✓ Новый FAISS индекс готов к использованию")
     
     def _create_chunks(self, text: str, chunk_size: int = 500, overlap: int = 50) -> List[str]:
         """
@@ -95,7 +116,7 @@ class EmbeddingStore:
     
     def _create_embeddings(self, texts: List[str]) -> List[List[float]]:
         """
-        Создает эмбеддинги для списка текстов используя OpenAI API.
+        Создает эмбеддинги для списка текстов используя Yandex Cloud API.
         
         Args:
             texts: Список текстов для создания эмбеддингов
@@ -104,16 +125,43 @@ class EmbeddingStore:
             Список векторов эмбеддингов
         """
         try:
-            # Отправляем запрос к OpenAI API для создания эмбеддингов
-            # API автоматически обрабатывает батчи текстов
-            response = self.openai_client.embeddings.create(
-                model=self.embedding_model,
-                input=texts,
-                encoding_format="float"  # Получаем векторы в формате float
-            )
+            embeddings = []
             
-            # Извлекаем векторы эмбеддингов из ответа
-            embeddings = [item.embedding for item in response.data]
+            # Yandex Cloud API обрабатывает тексты по одному
+            # Формируем modelUri для модели эмбеддингов
+            model_uri = f"emb://{self.folder_id}/{self.embedding_model}"
+            
+            headers = {
+                "Authorization": f"Api-Key {self.api_key}",
+                "Content-Type": "application/json"
+            }
+            
+            # Обрабатываем каждый текст отдельно
+            for text in texts:
+                payload = {
+                    "modelUri": model_uri,
+                    "text": text
+                }
+                
+                response = requests.post(
+                    self.api_url,
+                    headers=headers,
+                    json=payload,
+                    timeout=30
+                )
+                
+                if response.status_code != 200:
+                    error_msg = f"Ошибка API Yandex Cloud: {response.status_code} - {response.text}"
+                    print(f"❌ {error_msg}")
+                    raise Exception(error_msg)
+                
+                result = response.json()
+                # Извлекаем вектор эмбеддинга из ответа
+                embedding = result.get("embedding", [])
+                if not embedding:
+                    raise Exception(f"Пустой эмбеддинг в ответе API: {result}")
+                
+                embeddings.append(embedding)
             
             return embeddings
             
@@ -126,18 +174,17 @@ class EmbeddingStore:
         Добавляет документы в векторное хранилище.
         
         Каждый документ разбивается на чанки, для каждого чанка создается
-        эмбеддинг через OpenAI API, и все сохраняется в ChromaDB.
+        эмбеддинг через Yandex Cloud API, и все сохраняется в FAISS.
         
         Args:
             documents: Список кортежей (название_документа, текст_документа)
         """
         all_chunks = []
         all_metadatas = []
-        all_ids = []
         
-        chunk_id = self.collection.count()  # Начинаем нумерацию с текущего количества
+        chunk_id = len(self.documents)  # Начинаем нумерацию с текущего количества
         
-        print(f"\nДобавление {len(documents)} документов в ChromaDB...")
+        print(f"\nДобавление {len(documents)} документов в FAISS...")
         
         for doc_name, doc_text in documents:
             # Разбиваем документ на чанки
@@ -149,17 +196,18 @@ class EmbeddingStore:
                 all_chunks.append(chunk)
                 all_metadatas.append({
                     "source": doc_name,
+                    "chunk_id": chunk_id,
                     "chunk_length": len(chunk)
                 })
-                all_ids.append(f"chunk_{chunk_id}")
                 chunk_id += 1
         
-        # Создаем эмбеддинги через OpenAI API
-        print(f"\nСоздание эмбеддингов для {len(all_chunks)} чанков через OpenAI API...")
+        # Создаем эмбеддинги через Yandex Cloud API
+        print(f"\nСоздание эмбеддингов для {len(all_chunks)} чанков через Yandex Cloud API...")
         print(f"(Модель: {self.embedding_model})")
         
-        # OpenAI API имеет ограничение на размер батча, поэтому обрабатываем по частям
-        batch_size = 100  # Максимум 100 текстов за раз для безопасности
+        # Yandex Cloud API обрабатывает тексты по одному
+        # Для безопасности обрабатываем батчами
+        batch_size = 10  # Обрабатываем по 10 текстов за раз
         all_embeddings = []
         
         for i in range(0, len(all_chunks), batch_size):
@@ -169,18 +217,51 @@ class EmbeddingStore:
             batch_embeddings = self._create_embeddings(batch)
             all_embeddings.extend(batch_embeddings)
         
-        # Добавляем все данные в ChromaDB одним батчем
-        print("Сохранение в ChromaDB...")
-        self.collection.add(
-            embeddings=all_embeddings,
-            documents=all_chunks,
-            metadatas=all_metadatas,
-            ids=all_ids
-        )
+        # Преобразуем эмбеддинги в numpy массив
+        if not all_embeddings:
+            print("⚠ Нет эмбеддингов для сохранения")
+            return
         
-        print(f"✓ Добавлено {len(all_chunks)} чанков. Всего в базе: {self.collection.count()}")
+        embeddings_array = np.array(all_embeddings).astype('float32')
+        dimension = embeddings_array.shape[1]
+        
+        # Создаем или обновляем FAISS индекс
+        if self.index is None:
+            print(f"\nСоздание нового FAISS индекса (размерность: {dimension})...")
+            self.index = faiss.IndexFlatL2(dimension)
+            # Добавляем существующие эмбеддинги, если они есть
+            if len(self.documents) > 0:
+                # Нужно пересоздать индекс со всеми эмбеддингами
+                # Для простоты, если индекс пуст, создаем новый
+                pass
+        
+        # Добавляем новые эмбеддинги в индекс
+        print("Добавление эмбеддингов в FAISS индекс...")
+        self.index.add(embeddings_array)
+        
+        # Обновляем документы и метаданные
+        self.documents.extend(all_chunks)
+        self.metadatas.extend(all_metadatas)
+        
+        # Сохраняем индекс и метаданные
+        print("Сохранение FAISS индекса и метаданных...")
+        faiss.write_index(self.index, str(self.index_path))
+        
+        metadata_dict = {
+            'documents': self.documents,
+            'metadatas': self.metadatas
+        }
+        with open(self.metadata_path, 'wb') as f:
+            pickle.dump(metadata_dict, f)
+        
+        print(f"✓ Добавлено {len(all_chunks)} чанков. Всего в базе: {len(self.documents)}")
     
-    def search(self, query: str, top_k: int = 3) -> List[Tuple[str, str, float]]:
+    def search(
+        self, 
+        query: str, 
+        top_k: int = 3,
+        source_filter: Optional[str] = None
+    ) -> List[Tuple[str, str, float]]:
         """
         Выполняет семантический поиск по векторному хранилищу.
         
@@ -189,36 +270,45 @@ class EmbeddingStore:
         Args:
             query: Поисковый запрос пользователя
             top_k: Количество результатов для возврата
+            source_filter: Фильтр по источнику (если указан, возвращаются только чанки из этого источника)
             
         Returns:
             Список кортежей (текст_чанка, источник, расстояние)
             Расстояние: чем меньше, тем более релевантен результат
         """
-        # Проверяем, есть ли документы в коллекции
-        if self.collection.count() == 0:
-            print("⚠ Предупреждение: коллекция пуста, нет документов для поиска")
+        # Проверяем, есть ли документы
+        if not self.index or len(self.documents) == 0:
+            print("⚠ Предупреждение: индекс пуст, нет документов для поиска")
             return []
         
-        # Создаем эмбеддинг для запроса через OpenAI API
+        # Создаем эмбеддинг для запроса через Yandex Cloud API
         query_embeddings = self._create_embeddings([query])
         query_embedding = query_embeddings[0]
+        query_vector = np.array([query_embedding]).astype('float32')
         
-        # Выполняем поиск в ChromaDB
-        results = self.collection.query(
-            query_embeddings=[query_embedding],
-            n_results=min(top_k, self.collection.count())
-        )
+        # Выполняем поиск в FAISS (берем больше результатов, если нужна фильтрация)
+        search_k = top_k * 3 if source_filter else top_k  # Берем больше, если фильтруем
+        k = min(search_k, len(self.documents))
+        distances, indices = self.index.search(query_vector, k)
         
-        # Форматируем результаты
+        # Форматируем результаты с учетом фильтра
         formatted_results = []
         
-        if results['documents'] and len(results['documents'][0]) > 0:
-            for i in range(len(results['documents'][0])):
-                chunk_text = results['documents'][0][i]
-                source = results['metadatas'][0][i]['source']
-                distance = results['distances'][0][i]
+        for i, idx in enumerate(indices[0]):
+            if idx < len(self.documents):  # Проверяем валидность индекса
+                chunk_text = self.documents[idx]
+                source = self.metadatas[idx]['source']
+                distance = float(distances[0][i])
+                
+                # Применяем фильтр по источнику, если указан
+                if source_filter and source_filter.lower() not in source.lower():
+                    continue
                 
                 formatted_results.append((chunk_text, source, distance))
+                
+                # Останавливаемся, когда набрали нужное количество
+                if len(formatted_results) >= top_k:
+                    break
         
         return formatted_results
     
@@ -226,13 +316,24 @@ class EmbeddingStore:
         """
         Очищает коллекцию (удаляет все документы).
         """
-        # Удаляем коллекцию и создаем заново
-        self.client.delete_collection(self.collection.name)
-        self.collection = self.client.get_or_create_collection(
-            name=self.collection.name,
-            metadata={"description": "Документы для RAG-ассистента"}
-        )
+        # Удаляем файлы индекса и метаданных
+        if self.index_path.exists():
+            self.index_path.unlink()
+        if self.metadata_path.exists():
+            self.metadata_path.unlink()
+        
+        # Сбрасываем состояние
+        self.index = None
+        self.documents = []
+        self.metadatas = []
+        
         print("✓ Коллекция очищена")
+    
+    def count(self) -> int:
+        """
+        Возвращает количество документов в коллекции.
+        """
+        return len(self.documents)
 
 
 def get_sample_documents() -> List[Tuple[str, str]]:
@@ -305,22 +406,22 @@ def get_sample_documents() -> List[Tuple[str, str]]:
             аудио) в многомерном пространстве. Семантически похожие объекты 
             располагаются близко друг к другу в этом пространстве.
             
-            ChromaDB - это открытая векторная база данных, разработанная специально 
-            для работы с эмбеддингами в приложениях с искусственным интеллектом.
+            FAISS (Facebook AI Similarity Search) - это библиотека для эффективного 
+            поиска похожих векторов, разработанная Facebook AI Research.
             
-            Преимущества ChromaDB:
-            - Простота использования и встраивания в приложения
-            - Поддержка персистентного хранения данных
-            - Встроенная поддержка различных моделей эмбеддингов
-            - Быстрый семантический поиск
-            - Возможность работы как локально, так и в клиент-серверном режиме
+            Преимущества FAISS:
+            - Высокая производительность поиска
+            - Поддержка различных метрик расстояния (L2, косинусное расстояние)
+            - Эффективная работа с большими объемами данных
+            - Простота использования и интеграции
+            - Оптимизация для CPU и GPU
             
             Векторные базы данных критически важны для RAG-систем, так как они 
             позволяют быстро находить релевантные документы на основе семантического 
             сходства запроса с содержимым базы данных.
             
-            OpenAI предоставляет мощные модели для создания эмбеддингов, такие как 
-            text-embedding-3-small и text-embedding-3-large. Эти модели создают 
+            Yandex Cloud предоставляет мощные модели для создания эмбеддингов, такие как 
+            text-search-doc и text-search-query. Эти модели создают 
             высококачественные векторные представления текста, которые отлично 
             работают для семантического поиска в различных языках, включая русский.
             """
